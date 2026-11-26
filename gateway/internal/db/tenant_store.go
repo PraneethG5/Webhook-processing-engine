@@ -101,13 +101,13 @@ func (s *TenantStore) GetTenant(tenantID string) (*models.Tenant, bool) {
 	return t, ok
 }
 
-func (s *TenantStore) RecordInitialEvent(ctx context.Context, event *models.IngestEvent) error {
+func (s *TenantStore) RecordInitialEvent(ctx context.Context, event *models.IngestEvent) (bool, error) {
 	query := `
 		INSERT INTO webhook_events (id, tenant_id, idempotency_key, event_type, payload, status, max_retries, created_at)
 		VALUES ($1, $2, $3, $4, $5, 'PENDING', $6, NOW())
 		ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
 	`
-	_, err := s.db.ExecContext(ctx, query,
+	res, err := s.db.ExecContext(ctx, query,
 		event.EventID,
 		event.TenantID,
 		sql.NullString{String: event.IdempotencyKey, Valid: event.IdempotencyKey != ""},
@@ -115,5 +115,12 @@ func (s *TenantStore) RecordInitialEvent(ctx context.Context, event *models.Inge
 		string(event.Payload),
 		event.MaxRetries,
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return rows > 0, nil
 }

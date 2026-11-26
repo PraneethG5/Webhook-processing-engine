@@ -70,12 +70,13 @@ class DeadLetterQueueManager:
                 WHERE event_id = $1
             """, event_id)
 
+            payload_str = row["payload"] if isinstance(row["payload"], str) else json.dumps(row["payload"])
             await self.redis.xadd(ACTIVE_STREAM_KEY, {
                 "event_id": str(row["id"]),
                 "tenant_id": str(row["tenant_id"]),
                 "idempotency_key": row["idempotency_key"] or "",
                 "event_type": row["event_type"],
-                "payload": json.dumps(row["payload"]),
+                "payload": payload_str,
                 "received_at": 0,
                 "max_retries": row["max_retries"],
                 "attempt_count": 0

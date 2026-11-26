@@ -44,6 +44,8 @@ func (p *Producer) PushEvent(ctx context.Context, event *models.IngestEvent) (st
 
 	streamID, err := p.client.XAdd(ctx, &redis.XAddArgs{
 		Stream: StreamKey,
+		MaxLen: 100000,
+		Approx: true,
 		Values: values,
 	}).Result()
 	if err != nil {

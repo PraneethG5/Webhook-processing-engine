@@ -1,3 +1,4 @@
+import asyncio
 import hmac
 import hashlib
 import time
@@ -46,7 +47,7 @@ async def handle_webhook(request: web.Request):
         return web.json_response({"error": "simulated endpoint failure"}, status=500)
 
     if "delay" in query:
-        time.sleep(float(query["delay"]))
+        await asyncio.sleep(min(float(query["delay"]), 10.0))
 
     record = {
         "event_id": event_id,

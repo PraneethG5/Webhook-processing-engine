@@ -56,6 +56,27 @@ CREATE INDEX IF NOT EXISTS idx_events_created_at ON webhook_events(created_at DE
 CREATE INDEX IF NOT EXISTS idx_attempts_event_id ON delivery_attempts(event_id);
 CREATE INDEX IF NOT EXISTS idx_dlq_tenant ON dead_letter_events(tenant_id, replayed_at);
 
+ALTER TABLE tenants ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webhook_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE delivery_attempts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE dead_letter_events ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY tenant_isolation_tenants ON tenants
+    USING (id::text = current_setting('app.current_tenant_id', true));
+
+CREATE POLICY tenant_isolation_events ON webhook_events
+    USING (tenant_id::text = current_setting('app.current_tenant_id', true));
+
+CREATE POLICY tenant_isolation_attempts ON delivery_attempts
+    USING (EXISTS (
+        SELECT 1 FROM webhook_events e
+        WHERE e.id = delivery_attempts.event_id
+          AND e.tenant_id::text = current_setting('app.current_tenant_id', true)
+    ));
+
+CREATE POLICY tenant_isolation_dlq ON dead_letter_events
+    USING (tenant_id::text = current_setting('app.current_tenant_id', true));
+
 INSERT INTO tenants (id, name, inbound_secret, outbound_secret, destination_url, rate_limit_per_second, burst_limit)
 VALUES 
     ('11111111-1111-1111-1111-111111111111', 'tenant-alpha', 'sec_inbound_alpha_9f8e7d', 'sec_outbound_alpha_1a2b3c', 'http://mock-destination:9000/webhook', 100, 200),

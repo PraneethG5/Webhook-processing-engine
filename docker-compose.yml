@@ -4,13 +4,14 @@ services:
     container_name: polyglot-postgres
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
       POSTGRES_DB: webhooks
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - ./migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
       - pgdata:/var/lib/postgresql/data
+    mem_limit: 512m
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d webhooks"]
       interval: 3s
@@ -20,11 +21,12 @@ services:
   redis:
     image: redis:7.4-alpine
     container_name: polyglot-redis
-    command: redis-server --appendonly yes
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redisdata:/data
+    mem_limit: 384m
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 3s
@@ -41,12 +43,13 @@ services:
     environment:
       PORT: "8080"
       REDIS_ADDR: "redis:6379"
-      DATABASE_URL: "postgres://postgres:postgres@postgres:5432/webhooks?sslmode=disable"
+      DATABASE_URL: "postgres://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/webhooks?sslmode=disable"
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+    mem_limit: 256m
     restart: unless-stopped
 
   mock-destination:
@@ -55,7 +58,8 @@ services:
       dockerfile: Dockerfile
     container_name: polyglot-mock-destination
     ports:
-      - "9000:9000"
+      - "127.0.0.1:9000:9000"
+    mem_limit: 128m
     restart: unless-stopped
 
   worker:
@@ -64,11 +68,12 @@ services:
       dockerfile: Dockerfile
     container_name: polyglot-worker
     ports:
-      - "9100:9100"
+      - "127.0.0.1:9100:9100"
     environment:
       REDIS_ADDR: "redis:6379"
-      DATABASE_URL: "postgres://postgres:postgres@postgres:5432/webhooks?sslmode=disable"
+      DATABASE_URL: "postgres://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/webhooks?sslmode=disable"
       METRICS_PORT: "9100"
+      ALLOW_PRIVATE_DESTINATIONS: "true"
     depends_on:
       postgres:
         condition: service_healthy
@@ -76,18 +81,20 @@ services:
         condition: service_healthy
       mock-destination:
         condition: service_started
+    mem_limit: 512m
     restart: unless-stopped
 
   prometheus:
     image: prom/prometheus:v2.54.1
     container_name: polyglot-prometheus
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     depends_on:
       - gateway
       - worker
+    mem_limit: 256m
     restart: unless-stopped
 
 volumes:
