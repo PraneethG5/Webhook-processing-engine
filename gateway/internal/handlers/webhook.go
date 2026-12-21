@@ -5,35 +5,46 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/polyglot/webhook-gateway/internal/auth"
-	"github.com/polyglot/webhook-gateway/internal/db"
 	"github.com/polyglot/webhook-gateway/internal/metrics"
 	"github.com/polyglot/webhook-gateway/internal/models"
-	"github.com/polyglot/webhook-gateway/internal/queue"
 	"github.com/polyglot/webhook-gateway/internal/ratelimit"
 )
 
 const maxPayloadBytes = 1024 * 1024
-
-type WebhookHandler struct {
-	tenantStore *db.TenantStore
-	rateLimiter *ratelimit.TokenBucketLimiter
-	producer    *queue.Producer
+type EventStore interface {
+	GetTenant(tenantID string) (*models.Tenant, bool)
+	RecordInitialEvent(ctx context.Context, event *models.IngestEvent) (string, bool, error)
+	DeletePendingEvent(ctx context.Context, tenantID, eventID string) error
 }
 
-func NewWebhookHandler(ts *db.TenantStore, rl *ratelimit.TokenBucketLimiter, prod *queue.Producer) *WebhookHandler {
+type RateLimiter interface {
+	Allow(ctx context.Context, tenantID string, ratePerSec, burstLimit int) (ratelimit.Result, error)
+}
+
+type EventProducer interface {
+	PushEvent(ctx context.Context, event *models.IngestEvent) (string, error)
+}
+
+type WebhookHandler struct {
+	tenantStore EventStore
+	rateLimiter RateLimiter
+	producer    EventProducer
+}
+
+func NewWebhookHandler(ts EventStore, rl RateLimiter, prod EventProducer) *WebhookHandler {
 	return &WebhookHandler{
 		tenantStore: ts,
 		rateLimiter: rl,
 		producer:    prod,
 	}
 }
-
 func (h *WebhookHandler) HandleIngest(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 
@@ -138,7 +149,7 @@ func (h *WebhookHandler) HandleIngest(w http.ResponseWriter, r *http.Request) {
 	dbCtx, dbCancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer dbCancel()
 
-	inserted, err := h.tenantStore.RecordInitialEvent(dbCtx, event)
+	existingID, inserted, err := h.tenantStore.RecordInitialEvent(dbCtx, event)
 	if err != nil {
 		metrics.WebhookRejectedTotal.WithLabelValues(tenantID, "db_write_error").Inc()
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist event"})
@@ -147,7 +158,7 @@ func (h *WebhookHandler) HandleIngest(w http.ResponseWriter, r *http.Request) {
 	if !inserted {
 		respondJSON(w, http.StatusAccepted, models.WebhookResponse{
 			Status:    "duplicate",
-			EventID:   "",
+			EventID:   existingID,
 			Message:   "duplicate idempotency key ignored",
 			Timestamp: time.Now().UnixMilli(),
 		})
@@ -155,8 +166,14 @@ func (h *WebhookHandler) HandleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if _, err := h.producer.PushEvent(r.Context(), event); err != nil {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if delErr := h.tenantStore.DeletePendingEvent(cleanupCtx, tenant.ID, event.EventID); delErr != nil {
+			log.Printf("failed to roll back pending event %s after queue error: %v", event.EventID, delErr)
+		}
+		cleanupCancel()
+
 		metrics.WebhookRejectedTotal.WithLabelValues(tenantID, "queue_push_error").Inc()
-		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to enqueue event"})
+		respondJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "failed to enqueue event; safe to retry"})
 		return
 	}
 

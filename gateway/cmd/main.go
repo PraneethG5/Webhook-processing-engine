@@ -18,6 +18,61 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+func initRedisWithRetry(rdb *redis.Client, attempts int, delay time.Duration) (*ratelimit.TokenBucketLimiter, error) {
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		err := rdb.Ping(ctx).Err()
+		if err == nil {
+			limiter, limErr := ratelimit.NewTokenBucketLimiter(ctx, rdb)
+			cancel()
+			if limErr == nil {
+				return limiter, nil
+			}
+			lastErr = limErr
+		} else {
+			cancel()
+			lastErr = err
+		}
+		log.Printf("redis init attempt %d/%d failed: %v", i+1, attempts, lastErr)
+		time.Sleep(delay)
+	}
+	return nil, lastErr
+}
+
+func runOutboxSweeper(ctx context.Context, store *db.TenantStore, producer *queue.Producer) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			sweepCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			stale, err := store.FetchStalePendingEvents(sweepCtx, 15*time.Second, 50)
+			if err != nil {
+				cancel()
+				log.Printf("outbox sweeper query error: %v", err)
+				continue
+			}
+			for _, ev := range stale {
+				claimed, claimErr := producer.TryClaimOutbox(sweepCtx, ev.EventID)
+				if claimErr != nil || !claimed {
+					continue
+				}
+				if _, pushErr := producer.PushEvent(sweepCtx, ev); pushErr != nil {
+					_ = producer.ReleaseOutboxClaim(sweepCtx, ev.EventID)
+					log.Printf("outbox sweeper push failed for %s: %v", ev.EventID, pushErr)
+				} else {
+					log.Printf("outbox sweeper recovered pending event %s", ev.EventID)
+				}
+			}
+			cancel()
+		}
+	}
+}
+
 func main() {
 	cfg := config.LoadConfig()
 
@@ -27,25 +82,22 @@ func main() {
 		DB:       0,
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	if err := rdb.Ping(ctx).Err(); err != nil {
-		log.Printf("redis ping failed: %v", err)
-	}
-
-	rateLimiter, err := ratelimit.NewTokenBucketLimiter(context.Background(), rdb)
+	rateLimiter, err := initRedisWithRetry(rdb, 10, 2*time.Second)
 	if err != nil {
-		log.Fatalf("failed to init rate limiter: %v", err)
+		log.Fatalf("failed to init redis rate limiter: %v", err)
 	}
 
 	tenantStore, err := db.NewTenantStore(cfg.DatabaseURL)
 	if err != nil {
 		log.Fatalf("failed to init tenant store: %v", err)
 	}
+	defer tenantStore.Close()
 
 	producer := queue.NewProducer(rdb)
 	webhookHandler := handlers.NewWebhookHandler(tenantStore, rateLimiter, producer)
+
+	sweeperCtx, sweeperCancel := context.WithCancel(context.Background())
+	go runOutboxSweeper(sweeperCtx, tenantStore, producer)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/webhooks", webhookHandler.HandleIngest)
@@ -76,6 +128,7 @@ func main() {
 
 	<-stop
 	log.Println("shutting down gateway...")
+	sweeperCancel()
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
