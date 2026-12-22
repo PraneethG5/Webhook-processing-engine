@@ -1,13 +1,11 @@
-import time
 import logging
+import time
 from typing import Dict
 from urllib.parse import urlparse
-
 logger = logging.getLogger(__name__)
 
 class CircuitBreakerOpenException(Exception):
     """Raised when request is dropped because destination circuit breaker is OPEN."""
-    pass
 
 class HostCircuitBreaker:
     STATE_CLOSED = "CLOSED"
@@ -20,6 +18,7 @@ class HostCircuitBreaker:
         self.state = self.STATE_CLOSED
         self.consecutive_failures = 0
         self.last_failure_time = 0.0
+        self._probe_in_flight = False
 
     def can_attempt(self) -> bool:
         now = time.time()
@@ -28,14 +27,17 @@ class HostCircuitBreaker:
 
         if self.state == self.STATE_OPEN:
             if now - self.last_failure_time >= self.recovery_timeout:
-                logger.info("Circuit transitioning from OPEN to HALF_OPEN (probing)")
+                logger.info("Circuit transitioning from OPEN to HALF_OPEN (single probe)")
                 self.state = self.STATE_HALF_OPEN
+                self._probe_in_flight = True
                 return True
             return False
 
         if self.state == self.STATE_HALF_OPEN:
-            # In half-open, allow single probe attempt
-            return True
+            if not self._probe_in_flight:
+                self._probe_in_flight = True
+                return True
+            return False
 
         return True
 
@@ -44,18 +46,29 @@ class HostCircuitBreaker:
             logger.info("Probe succeeded. Circuit reset to CLOSED.")
         self.state = self.STATE_CLOSED
         self.consecutive_failures = 0
+        self._probe_in_flight = False
+
+    def record_client_error(self):
+        """Record a reachable 4xx response (host is up; clear half-open probe state)."""
+        self._probe_in_flight = False
+        if self.state == self.STATE_HALF_OPEN:
+            self.state = self.STATE_CLOSED
+            self.consecutive_failures = 0
 
     def record_failure(self):
         self.last_failure_time = time.time()
         self.consecutive_failures += 1
+        self._probe_in_flight = False
 
         if self.state == self.STATE_HALF_OPEN:
             logger.warning("Probe failed in HALF_OPEN state. Tripping circuit back to OPEN.")
             self.state = self.STATE_OPEN
         elif self.consecutive_failures >= self.failure_threshold:
             logger.warning(
-                f"Consecutive failures ({self.consecutive_failures}) reached threshold ({self.failure_threshold}). "
-                f"Tripping circuit to OPEN for {self.recovery_timeout}s."
+                "Consecutive failures (%s) reached threshold (%s). Tripping circuit to OPEN for %ss.",
+                self.consecutive_failures,
+                self.failure_threshold,
+                self.recovery_timeout,
             )
             self.state = self.STATE_OPEN
 

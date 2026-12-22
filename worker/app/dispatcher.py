@@ -16,7 +16,6 @@ logger = logging.getLogger(__name__)
 
 ALLOW_PRIVATE_DESTINATIONS = os.getenv("ALLOW_PRIVATE_DESTINATIONS", "false").lower() == "true"
 
-
 def is_safe_destination_url(url: str) -> Tuple[bool, str]:
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -36,7 +35,6 @@ def is_safe_destination_url(url: str) -> Tuple[bool, str]:
             return False, f"blocked non-public destination IP: {ip}"
 
     return True, ""
-
 
 class WebhookDispatcher:
     def __init__(self, circuit_breakers: CircuitBreakerRegistry):
@@ -129,6 +127,8 @@ class WebhookDispatcher:
                 else:
                     if resp.status >= 500 or resp.status == 429:
                         breaker.record_failure()
+                    else:
+                        breaker.record_client_error()
                     return DeliveryResult(
                         success=False,
                         status_code=resp.status,
